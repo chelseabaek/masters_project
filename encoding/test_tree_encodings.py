@@ -113,12 +113,53 @@ def test_vecteurs_invalides():
 
 
 def test_erreurs_newick():
-    for bad in ["(A,B,C);", "((A,B),C)", "((A,B),(A,C));", "(A,(B));"]:
+    for bad in ["((A,B),C)", "((A,B),(A,C));", "(A);"]:
         try:
             encode(bad, "ola")
             assert False, bad
         except ValueError:
             pass
+    try:
+        encode("(A,B,C);", "ola", polytomies="error")
+        assert False
+    except ValueError:
+        pass
+
+
+def test_noeuds_unaires():
+    # racine a un seul enfant et etiquettes internes (format de sortie de phylo2vec)
+    t = "(((3,1)4,(2,0)5)6);"
+    for method in ("hop", "ola", "p2v"):
+        v, _, taxa = encode(t, method)
+        assert taxa == ["0", "1", "2", "3"]
+        assert same_topology(decode(v, method, taxa=taxa), "((3,1),(2,0));")
+    # noeud unaire interne : les longueurs s'additionnent
+    v, bl, taxa = encode("((A:1,(B:2):0.5):3,C:4);", "ola")
+    assert decode(v, "ola", taxa, bl) == "((A:1,B:2.5):3,C:4);"
+
+
+def test_polytomies():
+    rng = random.Random(2)
+    for _ in range(200):
+        n = rng.randint(3, 30)
+        taxa = [f"t{k}" for k in range(n)]
+        tree = random_tree(taxa, rng)
+        # on cree des polytomies en fusionnant au hasard des noeuds internes
+        internes = [u for u in _postorder(tree) if not u.is_leaf() and u.parent is not None]
+        for u in rng.sample(internes, k=len(internes) // 2):
+            u.length = 0.0
+        from tree_encodings import collapse_zero_branches
+        nwk = write_newick(collapse_zero_branches(tree))
+        for method in ("hop", "ola", "p2v"):
+            v, bl, order = encode(nwk, method, taxa)
+            assert is_valid(v, method, n)
+            back = decode(v, method, taxa=order, branch_lengths=bl, collapse_zero=True)
+            assert clades(back) == clades(nwk), (method, nwk, back)
+
+
+def _postorder(root):
+    from tree_encodings import postorder
+    return postorder(root)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,10 @@ vectoriels, dans les deux sens, avec verification de validite.
 
 Conventions communes
 --------------------
-  * Les arbres sont enracines et binaires (chaque noeud interne a 2 enfants).
+  * Les encodages sont definis pour des arbres enracines binaires. Les arbres
+    non binaires sont acceptes et rendus binaires avant l'encodage (voir
+    make_binary) : noeuds a un seul enfant supprimes, polytomies resolues avec
+    des branches de longueur 0 (decode(..., collapse_zero=True) les retrouve).
   * L'ordre des feuilles est fixe par la liste `taxa` : taxa[k] recoit l'indice k
     (0..n-1) pour OLA et Phylo2Vec, et l'etiquette k+1 (1..n) pour HOP, comme
     dans les articles. Sans `taxa`, les noms sont tries (les nombres dans
@@ -216,7 +219,86 @@ def _check_binary_and_index(root: Node, taxa: Optional[Sequence[str]]) -> Tuple[
 
 
 def _as_tree(tree) -> Node:
-    return parse_newick(tree) if isinstance(tree, str) else tree
+    # on travaille toujours sur une copie, pour ne pas modifier l'arbre de l'appelant
+    return parse_newick(tree if isinstance(tree, str) else write_newick(tree))
+
+
+def _add_lengths(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    if a is None and b is None:
+        return None
+    return (a or 0.0) + (b or 0.0)
+
+
+def make_binary(root: Node, polytomies: str = "resolve",
+                taxa: Optional[Sequence[str]] = None) -> Node:
+    """Rend un arbre binaire (modifie l'arbre en place et renvoie la racine).
+
+    * Noeuds a un seul enfant (ex. la racine de "(((3,1)4,(2,0)5)6);") :
+      supprimes, leurs longueurs de branches sont additionnees. La topologie
+      ne change pas.
+    * Polytomies (noeud a k > 2 enfants) :
+        polytomies="resolve" (defaut) : resolues de facon deterministe en
+            peigne. Les enfants sont tries par plus petite feuille (selon
+            l'ordre de `taxa`, sinon l'ordre alphabetique/numerique des noms)
+            puis regroupes
+            ((((c1,c2),c3),c4)...). Les nouvelles branches internes ont une
+            longueur 0, ce qui permet de retrouver la polytomie au decodage
+            avec decode(..., collapse_zero=True).
+        polytomies="error" : leve une ValueError.
+    """
+    if polytomies not in ("resolve", "error"):
+        raise ValueError("polytomies doit valoir 'resolve' ou 'error'.")
+
+    # 1. Suppression des noeuds unaires
+    for u in postorder(root):
+        if len(u.children) == 1:
+            child = u.children[0]
+            child.length = _add_lengths(u.length, child.length)
+            p = u.parent
+            if p is None:
+                child.parent = None
+                root = child
+            else:
+                p.children[p.children.index(u)] = child
+                child.parent = p
+
+    # 2. Resolution des polytomies
+    rank = {name: k for k, name in enumerate(taxa)} if taxa is not None else None
+    min_name: Dict[int, object] = {}
+    for u in postorder(root):
+        if u.is_leaf():
+            name = u.name or ""
+            min_name[id(u)] = (rank.get(name, len(rank)), name) if rank is not None else _natural_key(name)
+            continue
+        min_name[id(u)] = min(min_name[id(c)] for c in u.children)
+        if len(u.children) > 2:
+            if polytomies == "error":
+                hint = " (arbre non enracine ?)" if u is root and len(u.children) == 3 else ""
+                raise ValueError(f"Noeud a {len(u.children)} enfants{hint} : l'arbre doit etre binaire.")
+            kids = sorted(u.children, key=lambda c: min_name[id(c)])
+            cur = kids[0]
+            for c in kids[1:-1]:
+                w = Node(length=0.0)
+                w.add_child(cur)
+                w.add_child(c)
+                cur = w
+            u.children = []
+            u.add_child(cur)
+            u.add_child(kids[-1])
+    return root
+
+
+def collapse_zero_branches(root: Node, tol: float = 0.0) -> Node:
+    """Fusionne avec leur parent les noeuds internes dont la branche vaut <= tol
+    (l'inverse de la resolution des polytomies). Modifie l'arbre en place."""
+    for u in postorder(root):
+        p = u.parent
+        if p is not None and not u.is_leaf() and u.length is not None and u.length <= tol:
+            idx = p.children.index(u)
+            for c in u.children:
+                c.parent = p
+            p.children[idx:idx + 1] = u.children
+    return root
 
 
 # ---------------------------------------------------------------------------
@@ -539,9 +621,14 @@ def _clade_masks(root: Node, index: Dict[int, int]) -> Dict[int, int]:
     return m
 
 
-def encode(tree, method: str, taxa: Optional[Sequence[str]] = None
-           ) -> Tuple[List[int], List[float], List[str]]:
+def encode(tree, method: str, taxa: Optional[Sequence[str]] = None,
+           polytomies: str = "resolve") -> Tuple[List[int], List[float], List[str]]:
     """Encode un arbre (chaine Newick ou Node).
+
+    L'arbre est d'abord rendu binaire (voir make_binary) : les noeuds a un seul
+    enfant sont supprimes et, si polytomies="resolve", les polytomies sont
+    resolues avec des branches de longueur 0. Avec polytomies="error", un
+    arbre non binaire leve une ValueError.
 
     Renvoie (vecteur, longueurs_de_branches, taxa) :
       * vecteur : liste d'entiers selon `method` ('hop', 'ola', 'p2v') ;
@@ -550,7 +637,7 @@ def encode(tree, method: str, taxa: Optional[Sequence[str]] = None
       * taxa : l'ordre des feuilles utilise (a conserver pour decoder).
     """
     m = _method(method)
-    root = _as_tree(tree)
+    root = make_binary(_as_tree(tree), polytomies, taxa)
     taxa, index = _check_binary_and_index(root, taxa)
     n = len(taxa)
     v = _ENC[m](root, index, n)
@@ -571,8 +658,13 @@ def encode(tree, method: str, taxa: Optional[Sequence[str]] = None
 
 
 def decode(v: Sequence[int], method: str, taxa: Optional[Sequence[str]] = None,
-           branch_lengths: Optional[Sequence[float]] = None, as_tree: bool = False):
+           branch_lengths: Optional[Sequence[float]] = None, as_tree: bool = False,
+           collapse_zero: bool = False):
     """Decode un vecteur en arbre.
+
+    Avec branch_lengths et collapse_zero=True, les branches internes de
+    longueur 0 sont fusionnees, ce qui redonne les polytomies resolues par
+    encode().
 
     Renvoie une chaine Newick (ou un Node si as_tree=True). Sans `taxa`, les
     feuilles sont nommees par leur indice (0..n-1 pour OLA et Phylo2Vec,
@@ -596,6 +688,10 @@ def decode(v: Sequence[int], method: str, taxa: Optional[Sequence[str]] = None,
             u.length = float(branch_lengths[u.id])
     if branch_lengths is not None and root.length == 0.0:
         root.length = None
+    if collapse_zero:
+        if branch_lengths is None:
+            raise ValueError("collapse_zero=True demande des branch_lengths.")
+        root = collapse_zero_branches(root)
     return root if as_tree else write_newick(root)
 
 
