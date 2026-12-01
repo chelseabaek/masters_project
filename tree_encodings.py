@@ -1,0 +1,686 @@
+"""
+tree_encodings.py
+=================
+
+Conversion entre arbres phylogenetiques (format Newick) et trois encodages
+vectoriels, dans les deux sens, avec verification de validite.
+
+  * HOP / LTSv   Chauve, Colijn & Zhang (2025), Phil. Trans. R. Soc. B 380:20230346.
+                 Le vecteur s'appelle "LTSv representation" dans l'article, HOP est
+                 l'operateur de rearrangement defini sur ces vecteurs.
+                 Vecteur de longueur 2n, valeurs 1..n, chaque valeur apparait 2 fois.
+  * OLA          Richman, Zhang & Matsen (2026), Bull. Math. Biol. 88:38.
+                 Vecteur de longueur n-1, -i < a_i < i  (a_1 = 0).
+  * Phylo2Vec    Penn et al. (2025), Syst. Biol. 74(2):250-261.
+                 Vecteur de longueur n-1, 0 <= v_j <= 2j  (v_0 = 0).
+                 Implementation alignee sur le code de reference des auteurs
+                 (paquet phylo2vec 0.1.12).
+
+Conventions communes
+--------------------
+  * Les arbres sont enracines et binaires (chaque noeud interne a 2 enfants).
+  * L'ordre des feuilles est fixe par la liste `taxa` : taxa[k] recoit l'indice k
+    (0..n-1) pour OLA et Phylo2Vec, et l'etiquette k+1 (1..n) pour HOP, comme
+    dans les articles. Sans `taxa`, les noms sont tries (les nombres dans
+    l'ordre numerique).
+  * Longueurs de branches : chaque encodage numerote les 2n-1 noeuds de l'arbre
+    de facon canonique (indices 0..2n-2). Le vecteur `bl` de longueur 2n-1 donne
+    la longueur de la branche au-dessus de chaque noeud (bl[racine] = longueur de
+    la branche racine, 0 si absente). Les indices 0..n-1 sont toujours les
+    feuilles dans l'ordre de `taxa`. Les indices n..2n-2 sont les noeuds
+    internes :
+        HOP        noeud interne d'etiquette i (2..n)  ->  n + i - 2
+        OLA        noeud interne d'etiquette -k (1..n-1) ->  n + k - 1
+        Phylo2Vec  noeud parent n..2n-2 de la matrice "ancestry" -> lui-meme
+
+Utilisation rapide
+------------------
+    >>> from tree_encodings import encode, decode
+    >>> v, bl, taxa = encode("((A:1,B:2):0.5,C:3);", "ola")
+    >>> decode(v, "ola", taxa=taxa, branch_lengths=bl)
+    '((A:1,B:2):0.5,C:3);'
+
+En ligne de commande :
+    python tree_encodings.py "((A,B),(C,D));"
+    python tree_encodings.py --decode hop "1 3 2 1 2 5 4 3 4 5"
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from typing import Dict, List, Optional, Sequence, Tuple
+
+METHODS = ("hop", "ola", "p2v")
+
+
+# ---------------------------------------------------------------------------
+# 1. Arbre et format Newick
+# ---------------------------------------------------------------------------
+
+class Node:
+    """Noeud d'un arbre enracine. `id` sert a la numerotation canonique."""
+
+    __slots__ = ("name", "length", "children", "parent", "id")
+
+    def __init__(self, name: Optional[str] = None, length: Optional[float] = None):
+        self.name = name
+        self.length = length
+        self.children: List["Node"] = []
+        self.parent: Optional["Node"] = None
+        self.id: Optional[int] = None
+
+    def add_child(self, child: "Node") -> "Node":
+        child.parent = self
+        self.children.append(child)
+        return child
+
+    def is_leaf(self) -> bool:
+        return not self.children
+
+    def __repr__(self) -> str:
+        return f"Node(name={self.name!r}, id={self.id}, n_children={len(self.children)})"
+
+
+def postorder(root: Node) -> List[Node]:
+    """Parcours postfixe (enfants avant parents), sans recursion."""
+    out, stack = [], [(root, False)]
+    while stack:
+        node, seen = stack.pop()
+        if seen:
+            out.append(node)
+        else:
+            stack.append((node, True))
+            for c in reversed(node.children):
+                stack.append((c, False))
+    return out
+
+
+def leaves(root: Node) -> List[Node]:
+    return [u for u in postorder(root) if u.is_leaf()]
+
+
+_TOKEN = re.compile(r"\s*('(?:[^']|'')*'|\[[^\]]*\]|[(),:;]|[^\s(),:;\[\]']+)")
+
+
+def parse_newick(newick: str) -> Node:
+    """Lit une chaine Newick et renvoie la racine.
+
+    Gere les noms (y compris entre apostrophes), les longueurs de branches,
+    les etiquettes internes (ignorees ensuite) et les commentaires [...].
+    """
+    tokens = [t for t in _TOKEN.findall(newick.strip()) if not t.startswith("[")]
+    if not tokens or tokens[-1] != ";":
+        raise ValueError("La chaine Newick doit se terminer par ';'.")
+    tokens = tokens[:-1]
+
+    root = Node()
+    current = root
+    stack: List[Node] = []
+    expect_length = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "(":
+            stack.append(current)
+            current = current.add_child(Node())
+        elif tok == ",":
+            if not stack:
+                raise ValueError("Virgule hors parentheses dans le Newick.")
+            current = stack[-1].add_child(Node())
+        elif tok == ")":
+            if not stack:
+                raise ValueError("Parenthese fermante en trop dans le Newick.")
+            current = stack.pop()
+        elif tok == ":":
+            expect_length = True
+        else:
+            if expect_length:
+                try:
+                    current.length = float(tok)
+                except ValueError:
+                    raise ValueError(f"Longueur de branche invalide : {tok!r}")
+                expect_length = False
+            else:
+                name = tok
+                if name.startswith("'"):
+                    name = name[1:-1].replace("''", "'")
+                current.name = name
+        i += 1
+    if stack:
+        raise ValueError("Parentheses non fermees dans le Newick.")
+    return root
+
+
+def _fmt_len(x: float) -> str:
+    return format(x, ".10g")
+
+
+def _fmt_name(name: str) -> str:
+    if re.search(r"[\s(),:;\[\]']", name):
+        return "'" + name.replace("'", "''") + "'"
+    return name
+
+
+def write_newick(root: Node, lengths: bool = True) -> str:
+    """Ecrit l'arbre en Newick (les noms internes ne sont pas ecrits)."""
+    text: Dict[int, str] = {}
+    for u in postorder(root):
+        if u.is_leaf():
+            s = _fmt_name(u.name if u.name is not None else "")
+        else:
+            s = "(" + ",".join(text[id(c)] for c in u.children) + ")"
+        if lengths and u.length is not None:
+            s += ":" + _fmt_len(u.length)
+        text[id(u)] = s
+    return text[id(root)] + ";"
+
+
+def _natural_key(name: str):
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in re.split(r"(\d+)", name) if t]
+
+
+def _check_binary_and_index(root: Node, taxa: Optional[Sequence[str]]) -> Tuple[List[str], Dict[int, int]]:
+    """Verifie que l'arbre est binaire et associe chaque feuille a son indice 0..n-1.
+
+    Renvoie (taxa, index) ou index[id(feuille)] = position dans taxa.
+    """
+    names = []
+    for u in postorder(root):
+        if u.is_leaf():
+            if not u.name:
+                raise ValueError("Toutes les feuilles doivent avoir un nom.")
+            names.append(u.name)
+        elif len(u.children) != 2:
+            where = "a la racine" if u is root else "dans l'arbre"
+            hint = (" (arbre non enracine ? enracinez-le d'abord, par exemple sur un groupe externe)"
+                    if u is root and len(u.children) == 3 else "")
+            raise ValueError(f"Noeud {where} avec {len(u.children)} enfants : "
+                             f"l'arbre doit etre binaire{hint}.")
+    if len(set(names)) != len(names):
+        raise ValueError("Noms de feuilles en double.")
+    if len(names) < 2:
+        raise ValueError("Il faut au moins 2 feuilles.")
+    if taxa is None:
+        taxa = sorted(names, key=_natural_key)
+    else:
+        taxa = list(taxa)
+        if sorted(taxa) != sorted(names):
+            missing = set(names) - set(taxa)
+            extra = set(taxa) - set(names)
+            raise ValueError(f"`taxa` ne correspond pas aux feuilles (absents de taxa : "
+                             f"{sorted(missing)}, en trop : {sorted(extra)}).")
+    pos = {name: k for k, name in enumerate(taxa)}
+    index = {id(u): pos[u.name] for u in postorder(root) if u.is_leaf()}
+    return taxa, index
+
+
+def _as_tree(tree) -> Node:
+    return parse_newick(tree) if isinstance(tree, str) else tree
+
+
+# ---------------------------------------------------------------------------
+# 2. HOP / LTSv  (Chauve, Colijn & Zhang 2025)
+# ---------------------------------------------------------------------------
+
+def _hop_encode(root: Node, index: Dict[int, int], n: int) -> List[int]:
+    # Etape 1 : min(u) = plus petite etiquette de feuille sous u (etiquettes 1..n)
+    mn: Dict[int, int] = {}
+    for u in postorder(root):
+        mn[id(u)] = index[id(u)] + 1 if u.is_leaf() else min(mn[id(c)] for c in u.children)
+
+    # Etape 2 : etiquette d'un noeud interne = max des min de ses deux enfants.
+    # Une racine "plantee" (au-dessus de la vraie racine) porte l'etiquette 1.
+    # Etape 3 : chemin P_i = du noeud etiquete i jusqu'a la feuille i ; on garde
+    # les etiquettes des noeuds internes strictement entre les deux.
+    def path_labels(start: Node, i: int) -> List[int]:
+        out, u = [], start
+        while not u.is_leaf():
+            out.append(max(mn[id(c)] for c in u.children))
+            u = next(c for c in u.children if mn[id(c)] == i)
+        return out
+
+    start_of = {}
+    for u in postorder(root):
+        if not u.is_leaf():
+            lab = max(mn[id(c)] for c in u.children)
+            start_of[lab] = next(c for c in u.children if mn[id(c)] == lab)
+
+    # Etape 4 : v = (1) + v(P1) + (1) + v(P2) + (2) + ... + v(Pn) + (n)
+    v = [1] + path_labels(root, 1) + [1]
+    for i in range(2, n + 1):
+        v += path_labels(start_of[i], i) + [i]
+    return v
+
+
+def validate_hop(v: Sequence[int], n: Optional[int] = None) -> List[str]:
+    """Liste des raisons pour lesquelles `v` n'est pas un vecteur HOP valide
+    (liste vide = valide). Definition 3.1 de Chauve et al. (2025)."""
+    errors = []
+    v = list(v)
+    if any(not isinstance(x, int) or isinstance(x, bool) for x in v):
+        try:
+            if all(float(x).is_integer() for x in v):
+                v = [int(x) for x in v]
+            else:
+                return ["Toutes les entrees doivent etre des entiers."]
+        except (TypeError, ValueError):
+            return ["Toutes les entrees doivent etre des entiers."]
+    if len(v) % 2 or len(v) < 4:
+        return [f"La longueur doit etre 2n avec n >= 2 (recue : {len(v)})."]
+    if n is not None and len(v) != 2 * n:
+        return [f"Pour n = {n} feuilles, la longueur doit etre {2 * n} (recue : {len(v)})."]
+    n = len(v) // 2
+    pos: Dict[int, List[int]] = {}
+    for k, x in enumerate(v):
+        pos.setdefault(x, []).append(k)
+    bad = sorted(x for x in pos if not 1 <= x <= n)
+    if bad:
+        errors.append(f"Valeurs hors de 1..{n} : {bad}.")
+    for i in range(1, n + 1):
+        if len(pos.get(i, [])) != 2:
+            errors.append(f"(i) La valeur {i} apparait {len(pos.get(i, []))} fois au lieu de 2.")
+    if errors:
+        return errors
+    if v[0] != 1:
+        errors.append("(ii) La premiere entree doit etre 1.")
+    for i in range(2, n + 1):
+        first_i, second_i = pos[i]
+        second_prev = pos[i - 1][1]
+        if not first_i < second_prev:
+            errors.append(f"(iii) La 1re occurrence de {i} doit preceder la 2e occurrence de {i - 1}.")
+        if not second_i > second_prev:
+            errors.append(f"(iv) La 2e occurrence de {i} doit suivre la 2e occurrence de {i - 1}.")
+    return errors
+
+
+def _hop_decode(v: Sequence[int]) -> Node:
+    """Algorithme de decodage de Chauve et al. : chaque paire de positions
+    consecutives (v_j, v_j+1) donne une arete. Feuilles 1..n, noeuds internes
+    n+1..2n (n+1 = racine plantee, retiree a la fin)."""
+    n = len(v) // 2
+    seen = set()
+    occ = []  # 1 = premiere occurrence, 2 = deuxieme
+    for x in v:
+        occ.append(2 if x in seen else 1)
+        seen.add(x)
+    nodes = {k: Node() for k in range(1, 2 * n + 1)}
+    for j in range(len(v) - 1):
+        a, b = v[j], v[j + 1]
+        oa, ob = occ[j], occ[j + 1]
+        if (oa, ob) == (1, 1):
+            parent, child = n + a, n + b
+        elif (oa, ob) == (1, 2):
+            parent, child = n + a, b
+        elif (oa, ob) == (2, 2):
+            parent, child = n + b, b
+        else:  # (2, 1)
+            parent, child = n + a + 1, n + b
+        nodes[parent].add_child(nodes[child])
+    planted = nodes[n + 1]
+    root = planted.children[0]
+    root.parent = None
+    # identifiants canoniques
+    for i in range(1, n + 1):
+        nodes[i].id = i - 1
+    for i in range(2, n + 1):
+        nodes[n + i].id = n + i - 2
+    return root
+
+
+# ---------------------------------------------------------------------------
+# 3. OLA  (Richman, Zhang & Matsen 2026)
+# ---------------------------------------------------------------------------
+
+def _ola_labels(root: Node, index: Dict[int, int]) -> Dict[int, int]:
+    """Etiquettes canoniques (algorithme 1) : feuille = son indice 0..n-1,
+    noeud interne = -max(clade-founder des deux enfants)."""
+    cf: Dict[int, int] = {}
+    lab: Dict[int, int] = {}
+    for u in postorder(root):
+        if u.is_leaf():
+            cf[id(u)] = lab[id(u)] = index[id(u)]
+        else:
+            a, b = (cf[id(c)] for c in u.children)
+            cf[id(u)] = min(a, b)
+            lab[id(u)] = -max(a, b)
+    return lab
+
+
+def _ola_encode(root: Node, index: Dict[int, int], n: int) -> List[int]:
+    lab = _ola_labels(root, index)
+    parent = {id(c): u for u in postorder(root) for c in u.children}
+    children = {id(u): list(u.children) for u in postorder(root)}
+    leaf_of = {index[id(u)]: u for u in leaves(root)}
+    a = [0] * (n - 1)
+    # Algorithme 2 : on retire les feuilles de n-1 a 1 en notant l'etiquette de la soeur
+    for i in range(n - 1, 0, -1):
+        leaf = leaf_of[i]
+        p = parent[id(leaf)]
+        sister = next(c for c in children[id(p)] if c is not leaf)
+        a[i - 1] = lab[id(sister)]
+        gp = parent.get(id(p))
+        if gp is not None:
+            children[id(gp)] = [sister if c is p else c for c in children[id(gp)]]
+            parent[id(sister)] = gp
+        else:
+            parent.pop(id(sister), None)
+    return a
+
+
+def validate_ola(a: Sequence[int], n: Optional[int] = None) -> List[str]:
+    """Liste des raisons pour lesquelles `a` n'est pas un vecteur OLA valide
+    (liste vide = valide). Condition : -i < a_i < i pour i = 1..n-1."""
+    a = list(a)
+    try:
+        if not all(float(x).is_integer() for x in a):
+            return ["Toutes les entrees doivent etre des entiers."]
+    except (TypeError, ValueError):
+        return ["Toutes les entrees doivent etre des entiers."]
+    a = [int(x) for x in a]
+    if len(a) < 1:
+        return ["La longueur doit etre n-1 avec n >= 2."]
+    if n is not None and len(a) != n - 1:
+        return [f"Pour n = {n} feuilles, la longueur doit etre {n - 1} (recue : {len(a)})."]
+    errors = []
+    for i, x in enumerate(a, start=1):
+        if not -i < x < i:
+            errors.append(f"a_{i} = {x} hors de l'intervalle ]{-i}, {i}[ "
+                          f"(valeurs permises : {-(i - 1)}..{i - 1}).")
+    return errors
+
+
+def _ola_decode(a: Sequence[int]) -> Node:
+    """Algorithme 3 : on ajoute la feuille i en subdivisant la branche au-dessus
+    du noeud d'etiquette a_i ; le nouveau noeud interne recoit l'etiquette -i."""
+    n = len(a) + 1
+    planted = Node()
+    nodes: Dict[int, Node] = {0: planted.add_child(Node())}
+    for i in range(1, n):
+        target = nodes[a[i - 1]]
+        p = target.parent
+        w = Node()
+        p.children[p.children.index(target)] = w
+        w.parent = p
+        w.add_child(target)
+        nodes[-i] = w
+        nodes[i] = w.add_child(Node())
+    for k in range(n):
+        nodes[k].id = k
+    for k in range(1, n):
+        nodes[-k].id = n + k - 1
+    root = planted.children[0]
+    root.parent = None
+    return root
+
+
+# ---------------------------------------------------------------------------
+# 4. Phylo2Vec  (Penn et al. 2025)
+# ---------------------------------------------------------------------------
+
+def _p2v_encode(root: Node, index: Dict[int, int], n: int) -> List[int]:
+    # "Cerises" : pour chaque noeud interne, [c1, c2, max(c1, c2)] ou c1, c2 sont
+    # les plus petites feuilles des deux sous-arbres enfants.
+    mn: Dict[int, int] = {}
+    rows = {}
+    for u in postorder(root):
+        if u.is_leaf():
+            mn[id(u)] = index[id(u)]
+        else:
+            c1, c2 = (mn[id(c)] for c in u.children)
+            mn[id(u)] = min(c1, c2)
+            rows[id(u)] = (c1, c2, max(c1, c2))
+    # Ordre : on "cueille" a chaque etape la cerise disponible (enfants deja
+    # cueillis ou feuilles) dont la plus grande feuille est maximale.
+    done = set()
+    ready = [u for u in postorder(root) if not u.is_leaf() and all(c.is_leaf() for c in u.children)]
+    cherries = []
+    while ready:
+        u = max(ready, key=lambda x: rows[id(x)][2])
+        ready.remove(u)
+        cherries.append(rows[id(u)])
+        done.add(id(u))
+        p = u.parent
+        if p is not None and all(c.is_leaf() or id(c) in done for c in p.children):
+            ready.append(p)
+    # Construction du vecteur (meme logique que _build_vector de la reference)
+    v = [0] * (n - 1)
+    for c1, c2, c_max in reversed(cherries):
+        subset = [r for r in cherries if r[2] <= c_max]
+        idx = next(k for k, r in enumerate(subset) if c_max in r[:2])
+        v[c_max - 1] = min(c1, c2) if idx == 0 else c_max - 1 + idx
+    return v
+
+
+def validate_p2v(v: Sequence[int], n: Optional[int] = None) -> List[str]:
+    """Liste des raisons pour lesquelles `v` n'est pas un vecteur Phylo2Vec valide
+    (liste vide = valide). Condition : 0 <= v_j <= 2j pour j = 0..n-2."""
+    v = list(v)
+    try:
+        if not all(float(x).is_integer() for x in v):
+            return ["Toutes les entrees doivent etre des entiers."]
+    except (TypeError, ValueError):
+        return ["Toutes les entrees doivent etre des entiers."]
+    v = [int(x) for x in v]
+    if len(v) < 1:
+        return ["La longueur doit etre n-1 avec n >= 2."]
+    if n is not None and len(v) != n - 1:
+        return [f"Pour n = {n} feuilles, la longueur doit etre {n - 1} (recue : {len(v)})."]
+    return [f"v[{j}] = {x} hors de l'intervalle 0..{2 * j}." for j, x in enumerate(v) if not 0 <= x <= 2 * j]
+
+
+def _p2v_pairs(v: Sequence[int]) -> List[Tuple[int, int]]:
+    pairs: List[Tuple[int, int]] = []
+    for i in range(len(v) - 1, -1, -1):
+        if v[i] <= i:
+            pairs.append((v[i], i + 1))
+    for j in range(1, len(v)):
+        nxt = j + 1
+        if v[j] == 2 * j:
+            pairs.append((0, nxt))
+        elif v[j] > j:
+            k = v[j] - 2 * j  # indice negatif, comme dans la reference
+            pairs.insert(k, (pairs[k - 1][0], nxt))
+    return pairs
+
+
+def _p2v_decode(v: Sequence[int]) -> Node:
+    n = len(v) + 1
+    nodes = {k: Node() for k in range(2 * n - 1)}
+    top = {}  # feuille -> plus haut noeud deja construit qui la contient
+    nxt = n
+    for c1, c2 in _p2v_pairs(v):
+        a, b = top.get(c1, c1), top.get(c2, c2)
+        nodes[nxt].add_child(nodes[a])
+        nodes[nxt].add_child(nodes[b])
+        top[c1] = top[c2] = nxt
+        nxt += 1
+    for k, node in nodes.items():
+        node.id = k
+    return nodes[2 * n - 2]
+
+
+# ---------------------------------------------------------------------------
+# 5. Interface generale
+# ---------------------------------------------------------------------------
+
+_ENC = {"hop": _hop_encode, "ola": _ola_encode, "p2v": _p2v_encode}
+_DEC = {"hop": _hop_decode, "ola": _ola_decode, "p2v": _p2v_decode}
+_VAL = {"hop": validate_hop, "ola": validate_ola, "p2v": validate_p2v}
+
+
+def _method(method: str) -> str:
+    m = method.lower().replace("phylo2vec", "p2v").replace("ltsv", "hop")
+    if m not in METHODS:
+        raise ValueError(f"Methode inconnue {method!r} (choix : hop, ola, p2v).")
+    return m
+
+
+def n_leaves_from_vector(v: Sequence[int], method: str) -> int:
+    return len(v) // 2 if _method(method) == "hop" else len(v) + 1
+
+
+def validate(v: Sequence[int], method: str, n: Optional[int] = None) -> List[str]:
+    """Liste des erreurs (vide si le vecteur est valide)."""
+    return _VAL[_method(method)](v, n)
+
+
+def is_valid(v: Sequence[int], method: str, n: Optional[int] = None) -> bool:
+    """True si `v` est un vecteur valide pour l'encodage `method`
+    ('hop', 'ola' ou 'p2v'), donc decodable en un arbre."""
+    return not validate(v, method, n)
+
+
+def _clade_masks(root: Node, index: Dict[int, int]) -> Dict[int, int]:
+    """Masque binaire des feuilles sous chaque noeud (pour apparier les noeuds)."""
+    m: Dict[int, int] = {}
+    for u in postorder(root):
+        m[id(u)] = (1 << index[id(u)]) if u.is_leaf() else (m[id(u.children[0])] | m[id(u.children[1])])
+    return m
+
+
+def encode(tree, method: str, taxa: Optional[Sequence[str]] = None
+           ) -> Tuple[List[int], List[float], List[str]]:
+    """Encode un arbre (chaine Newick ou Node).
+
+    Renvoie (vecteur, longueurs_de_branches, taxa) :
+      * vecteur : liste d'entiers selon `method` ('hop', 'ola', 'p2v') ;
+      * longueurs_de_branches : liste de 2n-1 reels (0.0 si absente du Newick),
+        indexee par la numerotation canonique decrite en tete de fichier ;
+      * taxa : l'ordre des feuilles utilise (a conserver pour decoder).
+    """
+    m = _method(method)
+    root = _as_tree(tree)
+    taxa, index = _check_binary_and_index(root, taxa)
+    n = len(taxa)
+    v = _ENC[m](root, index, n)
+
+    # Longueurs : on decode v pour obtenir la numerotation canonique, puis on
+    # apparie chaque noeud canonique au noeud d'origine qui a le meme clade.
+    length_of = {}
+    masks = _clade_masks(root, index)
+    for u in postorder(root):
+        length_of[masks[id(u)]] = u.length if u.length is not None else 0.0
+    canon = _DEC[m](v)
+    cidx = {id(u): u.id for u in leaves(canon)}
+    cmasks = _clade_masks(canon, cidx)
+    bl = [0.0] * (2 * n - 1)
+    for u in postorder(canon):
+        bl[u.id] = length_of[cmasks[id(u)]]
+    return v, bl, taxa
+
+
+def decode(v: Sequence[int], method: str, taxa: Optional[Sequence[str]] = None,
+           branch_lengths: Optional[Sequence[float]] = None, as_tree: bool = False):
+    """Decode un vecteur en arbre.
+
+    Renvoie une chaine Newick (ou un Node si as_tree=True). Sans `taxa`, les
+    feuilles sont nommees par leur indice (0..n-1 pour OLA et Phylo2Vec,
+    1..n pour HOP, comme dans les articles). Leve ValueError si `v` est invalide.
+    """
+    m = _method(method)
+    v = [int(x) for x in v]
+    errors = _VAL[m](v)
+    if errors:
+        raise ValueError(f"Vecteur {m.upper()} invalide :\n  - " + "\n  - ".join(errors))
+    n = n_leaves_from_vector(v, m)
+    if taxa is not None and len(taxa) != n:
+        raise ValueError(f"`taxa` contient {len(taxa)} noms mais le vecteur code {n} feuilles.")
+    if branch_lengths is not None and len(branch_lengths) != 2 * n - 1:
+        raise ValueError(f"`branch_lengths` doit avoir {2 * n - 1} valeurs (recu : {len(branch_lengths)}).")
+    root = _DEC[m](v)
+    for u in postorder(root):
+        if u.is_leaf():
+            u.name = taxa[u.id] if taxa is not None else str(u.id + 1 if m == "hop" else u.id)
+        if branch_lengths is not None:
+            u.length = float(branch_lengths[u.id])
+    if branch_lengths is not None and root.length == 0.0:
+        root.length = None
+    return root if as_tree else write_newick(root)
+
+
+# Raccourcis explicites
+def newick_to_hop(newick, taxa=None):
+    return encode(newick, "hop", taxa)
+
+
+def newick_to_ola(newick, taxa=None):
+    return encode(newick, "ola", taxa)
+
+
+def newick_to_p2v(newick, taxa=None):
+    return encode(newick, "p2v", taxa)
+
+
+def hop_to_newick(v, taxa=None, branch_lengths=None):
+    return decode(v, "hop", taxa, branch_lengths)
+
+
+def ola_to_newick(v, taxa=None, branch_lengths=None):
+    return decode(v, "ola", taxa, branch_lengths)
+
+
+def p2v_to_newick(v, taxa=None, branch_lengths=None):
+    return decode(v, "p2v", taxa, branch_lengths)
+
+
+def is_valid_hop(v, n=None) -> bool:
+    return not validate_hop(v, n)
+
+
+def is_valid_ola(v, n=None) -> bool:
+    return not validate_ola(v, n)
+
+
+def is_valid_p2v(v, n=None) -> bool:
+    return not validate_p2v(v, n)
+
+
+# ---------------------------------------------------------------------------
+# 6. Outils de comparaison
+# ---------------------------------------------------------------------------
+
+def clades(tree) -> set:
+    """Ensemble des clades (frozensets de noms de feuilles) d'un arbre enracine."""
+    root = _as_tree(tree)
+    under: Dict[int, frozenset] = {}
+    for u in postorder(root):
+        under[id(u)] = (frozenset([u.name]) if u.is_leaf()
+                        else frozenset().union(*(under[id(c)] for c in u.children)))
+    return set(under.values())
+
+
+def same_topology(t1, t2) -> bool:
+    """True si deux arbres enracines ont la meme topologie (memes clades)."""
+    return clades(t1) == clades(t2)
+
+
+# ---------------------------------------------------------------------------
+# 7. Ligne de commande
+# ---------------------------------------------------------------------------
+
+def _main(argv: List[str]) -> int:
+    if len(argv) >= 3 and argv[0] == "--decode":
+        method, vec = argv[1], argv[2]
+        v = [int(x) for x in re.split(r"[\s,]+", vec.strip("[]() ")) if x]
+        errors = validate(v, method)
+        if errors:
+            print("Vecteur invalide :")
+            for e in errors:
+                print("  -", e)
+            return 1
+        print(decode(v, method))
+        return 0
+    if len(argv) == 1 and not argv[0].startswith("-"):
+        v_hop, bl, taxa = encode(argv[0], "hop")
+        print("Ordre des feuilles :", taxa)
+        print("HOP       :", v_hop)
+        print("OLA       :", encode(argv[0], "ola", taxa)[0])
+        print("Phylo2Vec :", encode(argv[0], "p2v", taxa)[0])
+        return 0
+    print(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))
