@@ -88,4 +88,4 @@ python -m pytest test_tree_encodings.py
 
 ## Development
 
-Claude was used to assist with the implementation and testing of this folder.
+Claude was used to assist with the implementation and testing of this project.
