@@ -157,6 +157,39 @@ def test_polytomies():
             assert clades(back) == clades(nwk), (method, nwk, back)
 
 
+def test_reroot_arbre_non_enracine():
+    # racine a 3 enfants (sortie typique d'IQ-TREE) : on enracine sur le 1er taxon
+    t = "((A:1,B:2):0.5,C:3,(D:1,E:1):2);"
+    for method in ("hop", "ola", "p2v"):
+        v, bl, taxa = encode(t, method, reroot=True)
+        back = decode(v, method, taxa=taxa, branch_lengths=bl)
+        assert same_topology(back, "(A,(B,(C,(D,E))));"), back
+    # deux enracinements du meme arbre non enracine -> meme vecteur
+    a = encode("((A,B),(C,(D,E)));", "ola", reroot=True)[0]
+    b = encode("(((A,B),C),(D,E));", "ola", reroot=True)[0]
+    assert a == b
+
+
+def test_ligne_de_commande_fichier(tmp_path=None):
+    import io, os, tempfile, contextlib
+    from tree_encodings import _main
+    d = tempfile.mkdtemp()
+    f = os.path.join(d, "arbres.nwk")
+    with open(f, "w") as fh:
+        fh.write("((A,B),(C,D));\n(A,(B,(C,D)));\n")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        _main([f])
+    assert out.getvalue().count("OLA") == 2 and "[0, -1, 2]" in out.getvalue()
+    g = os.path.join(d, "v.txt")
+    with open(g, "w") as fh:
+        fh.write("0 -1 2")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        _main(["--decode", "ola", g])
+    assert same_topology(out.getvalue().strip(), "((0,1),(2,3));")
+
+
 def _postorder(root):
     from tree_encodings import postorder
     return postorder(root)

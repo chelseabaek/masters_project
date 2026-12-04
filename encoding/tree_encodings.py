@@ -45,11 +45,15 @@ Utilisation rapide
 
 En ligne de commande :
     python tree_encodings.py "((A,B),(C,D));"
+    python tree_encodings.py arbres.nwk              (fichier, un ou plusieurs arbres)
+    python tree_encodings.py arbres.nwk --reroot     (arbres non enracines)
     python tree_encodings.py --decode hop "1 3 2 1 2 5 4 3 4 5"
+    python tree_encodings.py --decode ola vecteur.txt
 """
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -299,6 +303,50 @@ def collapse_zero_branches(root: Node, tol: float = 0.0) -> Node:
                 c.parent = p
             p.children[idx:idx + 1] = u.children
     return root
+
+
+def reroot_on_leaf(root: Node, leaf_name: str) -> Node:
+    """Renvoie l'arbre non enracine correspondant, enracine sur la branche
+    terminale de `leaf_name`.
+
+    Sert a enraciner de facon fixe un arbre non enracine (racine a 3 enfants,
+    comme dans les sorties d'IQ-TREE ou de RAxML) ou un arbre dont la racine
+    n'a pas de sens (modeles reversibles comme JC ou GTR). La
+    racine a pour enfants la feuille `leaf_name` (qui garde toute la longueur
+    de sa branche) et le reste de l'arbre (branche de longueur 0). Les deux
+    branches de l'ancienne racine sont fusionnees (longueurs additionnees).
+    """
+    # graphe non oriente : voisins[id] = liste de (noeud, longueur)
+    nbrs: Dict[int, List] = {}
+    nodes = postorder(root)
+    for u in nodes:
+        nbrs.setdefault(id(u), [])
+    for u in nodes:
+        for c in u.children:
+            nbrs[id(u)].append((c, c.length or 0.0))
+            nbrs[id(c)].append((u, c.length or 0.0))
+    # suppression de l'ancienne racine (degre 2)
+    if len(root.children) == 2:
+        (a, la), (b, lb) = nbrs.pop(id(root))
+        nbrs[id(a)] = [(x, l) for x, l in nbrs[id(a)] if x is not root] + [(b, la + lb)]
+        nbrs[id(b)] = [(x, l) for x, l in nbrs[id(b)] if x is not root] + [(a, la + lb)]
+    leaf = next((u for u in nodes if u.is_leaf() and u.name == leaf_name), None)
+    if leaf is None:
+        raise ValueError(f"Feuille {leaf_name!r} absente de l'arbre.")
+    (start, pendant), = nbrs[id(leaf)]
+
+    new_root = Node()
+    new_root.add_child(Node(name=leaf.name, length=pendant))
+    top = new_root.add_child(Node(name=start.name if start.is_leaf() else None, length=0.0))
+    stack = [(start, leaf, top)]
+    while stack:
+        old, came_from, new = stack.pop()
+        for nb, l in nbrs[id(old)]:
+            if nb is came_from:
+                continue
+            child = new.add_child(Node(name=nb.name if not nbrs[id(nb)][1:] else None, length=l))
+            stack.append((nb, old, child))
+    return new_root
 
 
 # ---------------------------------------------------------------------------
@@ -622,13 +670,18 @@ def _clade_masks(root: Node, index: Dict[int, int]) -> Dict[int, int]:
 
 
 def encode(tree, method: str, taxa: Optional[Sequence[str]] = None,
-           polytomies: str = "resolve") -> Tuple[List[int], List[float], List[str]]:
+           polytomies: str = "resolve", reroot: bool = False
+           ) -> Tuple[List[int], List[float], List[str]]:
     """Encode un arbre (chaine Newick ou Node).
 
     L'arbre est d'abord rendu binaire (voir make_binary) : les noeuds a un seul
     enfant sont supprimes et, si polytomies="resolve", les polytomies sont
     resolues avec des branches de longueur 0. Avec polytomies="error", un
     arbre non binaire leve une ValueError.
+
+    Avec reroot=True, l'arbre est d'abord considere comme non enracine puis
+    enracine sur la branche du premier taxon de `taxa` (voir reroot_on_leaf).
+    A utiliser pour les arbres non enracines (racine a 3 enfants).
 
     Renvoie (vecteur, longueurs_de_branches, taxa) :
       * vecteur : liste d'entiers selon `method` ('hop', 'ola', 'p2v') ;
@@ -638,6 +691,10 @@ def encode(tree, method: str, taxa: Optional[Sequence[str]] = None,
     """
     m = _method(method)
     root = make_binary(_as_tree(tree), polytomies, taxa)
+    if reroot:
+        first = taxa[0] if taxa is not None else min(
+            (u.name or "" for u in leaves(root)), key=_natural_key)
+        root = reroot_on_leaf(root, first)
     taxa, index = _check_binary_and_index(root, taxa)
     n = len(taxa)
     v = _ENC[m](root, index, n)
@@ -755,26 +812,64 @@ def same_topology(t1, t2) -> bool:
 # 7. Ligne de commande
 # ---------------------------------------------------------------------------
 
+def _read_input(arg: str) -> str:
+    """Texte direct, chemin d'un fichier, ou '-' pour l'entree standard.
+    (Sous Windows, une ligne de commande est limitee a ~32 000 caracteres :
+    pour les grands arbres, passer par un fichier.)"""
+    if arg == "-":
+        return sys.stdin.read()
+    if os.path.isfile(arg):
+        with open(arg, encoding="utf-8") as f:
+            return f.read()
+    return arg
+
+
 def _main(argv: List[str]) -> int:
-    if len(argv) >= 3 and argv[0] == "--decode":
-        method, vec = argv[1], argv[2]
-        v = [int(x) for x in re.split(r"[\s,]+", vec.strip("[]() ")) if x]
-        errors = validate(v, method)
+    import argparse
+    p = argparse.ArgumentParser(
+        description="Encode un ou plusieurs arbres Newick en HOP, OLA et Phylo2Vec, "
+                    "ou decode un vecteur (--decode).")
+    p.add_argument("entree", help="arbre Newick, fichier contenant un ou plusieurs arbres, "
+                                  "ou '-' pour l'entree standard ; avec --decode : le vecteur "
+                                  "(ou un fichier qui le contient)")
+    p.add_argument("--decode", metavar="METHODE", choices=list(METHODS),
+                   help="decoder un vecteur hop, ola ou p2v au lieu d'encoder un arbre")
+    p.add_argument("--reroot", action="store_true",
+                   help="enraciner sur le premier taxon (pour les arbres non enracines)")
+    p.add_argument("--taxa", help="fichier contenant l'ordre des taxons (un nom par ligne, "
+                                  "ou separes par des virgules)")
+    p.add_argument("--method", choices=list(METHODS), help="n'afficher qu'un encodage")
+    a = p.parse_args(argv)
+
+    taxa = None
+    if a.taxa:
+        taxa = [x for x in re.split(r"[\s,]+", _read_input(a.taxa)) if x]
+
+    text = _read_input(a.entree)
+    if a.decode:
+        v = [int(x) for x in re.split(r"[\s,]+", text.strip().strip("[]()")) if x]
+        errors = validate(v, a.decode)
         if errors:
             print("Vecteur invalide :")
             for e in errors:
                 print("  -", e)
             return 1
-        print(decode(v, method))
+        print(decode(v, a.decode, taxa=taxa))
         return 0
-    if len(argv) == 1 and not argv[0].startswith("-"):
-        v_hop, bl, taxa = encode(argv[0], "hop")
-        print("Ordre des feuilles :", taxa)
-        print("HOP       :", v_hop)
-        print("OLA       :", encode(argv[0], "ola", taxa)[0])
-        print("Phylo2Vec :", encode(argv[0], "p2v", taxa)[0])
-        return 0
-    print(__doc__)
+
+    trees = [s.strip() + ";" for s in text.split(";") if s.strip()]
+    if not trees:
+        p.error("aucun arbre trouve dans l'entree.")
+    labels = {"hop": "HOP      ", "ola": "OLA      ", "p2v": "Phylo2Vec"}
+    for k, nwk in enumerate(trees):
+        if len(trees) > 1:
+            print(f"# Arbre {k + 1}")
+        order = None
+        for m in ([a.method] if a.method else ["hop", "ola", "p2v"]):
+            v, _, order = encode(nwk, m, taxa if order is None else order, reroot=a.reroot)
+            if m == (a.method or "hop"):
+                print("Ordre des feuilles :", order)
+            print(f"{labels[m]} :", v)
     return 0
 
 
