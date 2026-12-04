@@ -1,0 +1,58 @@
+IQ-TREE version 3.0.1 for MacOS Intel 64-bit built Jun 30 2025
+Developed by Bui Quang Minh, Thomas Wong, Nhan Ly-Trong, Huaiyan Ren
+Contributed by Lam-Tung Nguyen, Dominik Schrempf, Chris Bielow,
+Olga Chernomor, Michael Woodhams, Diep Thi Hoang, Heiko Schmidt
+
+Host:    Chelseas-MacBook-Air.local (SSE4.2, 16 GB RAM)
+Command: iqtree3 --alisim alignment_yh -t RANDOM{yh/1000} -redo
+Seed:    341251 (Using SPRNG - Scalable Parallel Random Number Generator)
+Time:    Fri Dec  4 15:00:32 2026
+Kernel:  SSE2 - 1 threads (8 CPU cores detected)
+
+Generating random Yule-Harding tree...
+1 tree(s) printed to alignment_yh.treefile
+[Alignment Simulator] Executing
+WARNING: Without Inference Mode, we strongly recommend users to specify model parameters for more accuracy simulations. Users could use <Model_Name>{<param_0>/.../<param_n>} to specify the model parameters. For the model HKY, users should provide 1 params (see User Manuals).
+WARNING: HKY must have unequal base frequencies. The base frequencies could be randomly generated if users do not provide them. However, we strongly recommend users specify the base frequencies by using +F{freq1/.../freqN} for better simulation accuracy.
+ - Tree filepath: alignment_yh.treefile
+ - Length of output sequences: 1000
+ - Model: HKY
+ - Number of output datasets: 1
+ - Number of threads: 1
+SUBSTITUTION PROCESS
+--------------------
+
+Model of substitution: HKY+F
+
+Rate parameter R:
+
+  A-C: 1.000
+  A-G: 1.000
+  A-T: 1.000
+  C-G: 1.000
+  C-T: 1.000
+  G-T: 1.000
+
+State frequencies: (empirical counts from alignment)
+
+  pi(A) = 0.298
+  pi(C) = 0.195
+  pi(G) = 0.279
+  pi(T) = 0.229
+
+Rate matrix Q:
+
+  A    -0.944     0.262     0.375     0.308
+  C     0.401     -1.08     0.375     0.308
+  G     0.401     0.262     -0.97     0.308
+  T     0.401     0.262     0.375     -1.04
+
+Model of rate heterogeneity: Uniform
+
+An alignment written to alignment_yh.phy
+Screen log file: alignment_yh.treefile.log
+[Alignment Simulator] Done
+Simulation CPU time: 0.031 sec (0h:0m:0s)
+Simulation wall-clock time: 0.053 sec (0h:0m:0s)
+
+Date and Time: Fri Dec  4 15:00:32 2026
