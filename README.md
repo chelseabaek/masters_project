@@ -11,12 +11,19 @@ encoding/
 
 simulation/
   generate_data.py        AliSim-backed dataset generator
-  open_npz.py             Example for loading a generated dataset
   test_generate_data.py   Dataset generation tests
   data/                   Generated .npz datasets
 
-test_data/                Additional project test data
+test_data/
+  arbre.nwk               Example Newick tree
 ```
+
+### Main scripts
+
+- `encoding/tree_encodings.py`: encodes Newick trees or files, decodes vectors, and optionally reroots unrooted trees.
+- `encoding/test_tree_encodings.py`: tests encoding bijections, validation, branch lengths, polytomies, rerooting, and CLI behavior.
+- `simulation/generate_data.py`: generates randomized trees and AliSim DNA alignments, then exports a NumPy `.npz` dataset.
+- `simulation/test_generate_data.py`: tests rerooting, distributions, dataset contents, encoding, and AliSim generation when IQ-TREE is available.
 
 ## Requirements
 
@@ -69,7 +76,8 @@ Encode a Newick tree or file in all three formats:
 
 ```bash
 python encoding/tree_encodings.py "((A,B),(C,D));"
-python encoding/tree_encodings.py examples.nwk
+python encoding/tree_encodings.py test_data/arbre.nwk
+python encoding/tree_encodings.py test_data/arbre.nwk --method ola
 ```
 
 Decode a vector:
@@ -78,6 +86,13 @@ Decode a vector:
 python encoding/tree_encodings.py --decode hop "1 3 2 1 2 5 4 3 4 5"
 python encoding/tree_encodings.py --decode ola "0 1 -1"
 python encoding/tree_encodings.py --decode p2v "0 2 1"
+```
+
+For an unrooted tree, reroot it on the first taxon and optionally provide a taxon order:
+
+```bash
+python encoding/tree_encodings.py "((A,B),(C,D));" --reroot --taxa "A,B,C,D"
+python encoding/tree_encodings.py --decode ola "0 1 -1" --taxa "A,B,C,D"
 ```
 
 ## Generate a simulation dataset
