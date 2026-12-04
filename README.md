@@ -2,7 +2,7 @@
 
 This folder contains utilities for converting rooted phylogenetic trees in Newick format to and from three vector encodings:
 
-- **HOP / LTSv** (`hop`)
+- **HOP** (`hop`)
 - **OLA** (`ola`)
 - **Phylo2Vec** (`p2v`)
 
@@ -86,27 +86,6 @@ They can also be run with pytest:
 python -m pytest test_tree_encodings.py
 ```
 
-## Simulating sequences with AliSim
-
-AliSim, included with IQ-TREE 2.4.0 or later, simulates sequence alignments
-from a Newick tree. The example tree is in `simulation/example_tree.nwk`.
-With IQ-TREE 3 installed, run this from the repository root:
-
-```bash
-iqtree3 --alisim simulation/alignment \
-  -m "HKY{2.0}+F{0.25/0.25/0.25/0.25}+G4{0.5}" \
-  -t simulation/example_tree.nwk \
-  --length 1000 \
-  --out-format fasta \
-  -seed 12345
-```
-
-This simulates a 1,000-site DNA alignment under HKY (transition/transversion
-ratio 2, equal base frequencies) with four-category gamma-distributed rate
-variation (shape 0.5), and writes `simulation/alignment.fa`. The fixed seed
-makes the simulation reproducible. For IQ-TREE 2 installations, replace
-`iqtree3` with `iqtree2`.
-
 ## Development
 
-Claude was used to assist with the implementation and testing of this folder.
+Claude was used to assist with the implementation and testing of this project.
