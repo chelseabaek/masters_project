@@ -165,6 +165,9 @@ python -m pytest simulation/test_generate_data.py
 
 AliSim-dependent tests are skipped when IQ-TREE is not installed.
 
+## To use Google Colab's runtime
+https://colab.research.google.com/drive/1bCq9FOStivtwlTgYNeAVC4mEJ8e_k5V1#scrollTo=KtawepeXM92n
+
 ## Development
 
 Claude was used to assist with the implementation and testing of this project.
